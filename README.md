@@ -2,11 +2,27 @@
 
 # WordPress NGINX + php-redis
 
-The aim of this repo is to create a [bitnami/wordpress-nginx](https://github.com/bitnami/bitnami-docker-wordpress-nginx/) docker image extended with the php-redis extension.
+The aim of this repo is to create a [bitnami/wordpress-nginx](https://github.com/bitnami/containers/tree/main/bitnami/wordpress-nginx) docker image extended with the php-redis extension.
 
-On a daily basis, a GitHub action in this repo will download the updated tags from the original repo, it will patch the Dockerfile with the php-redis extension and it will build the images.
+Every night, [a GitHub action](.github/workflows/daily.yaml) looks for Bitnami releases from the last 30 days that are not on Docker Hub yet. For each one it:
+
+1. builds Bitnami's Dockerfile, unchanged, from the release commit;
+2. adds php-redis on top of it with [redis/Dockerfile](redis/Dockerfile), which also enables it in `/opt/bitnami/php/etc/conf.d/redis.ini`;
+3. checks that redis is the only extension added and that PHP-FPM's configuration is valid;
+4. publishes `<version>-<os>-r<n>` (e.g. `7.1.5-debian-12-r4`). The newest release also moves `<version>`, `<major>` and `<major>-<os>`.
+
+Pull requests that touch the build only build and check the newest release, without publishing.
+
+To build an image locally:
+
+```sh
+docker build -t bitnami-base <bitnami/containers checkout>/bitnami/wordpress-nginx/7/debian-12
+docker build redis --build-arg BASE_IMAGE=bitnami-base -t wordlift/wordpress-nginx:local
+```
 
 The images are published to the Docker Hub at [wordlift/wordpress-nginx](https://hub.docker.com/r/wordlift/wordpress-nginx/tags).
+
+[php-patch/](php-patch/) is separate: it swaps PHP 8.2.35 into the WordPress 6.x images still in use.
 
 This repo is sponsored by WordLift.
 

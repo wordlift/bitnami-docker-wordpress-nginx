@@ -1,8 +1,21 @@
 name: 'Checkout the bitnami repo and build images'
+
+# Nightly: find Bitnami wordpress-nginx releases from the last 30 days that are not on Docker Hub yet,
+# build Bitnami's Dockerfile unchanged, add phpredis on top (redis/Dockerfile) and publish.
+# Pull request: build and check the newest release only, publish nothing.
 on:
   schedule:
     - cron: '0 1 * * *'
   workflow_dispatch:
+  pull_request:
+    paths: ['redis/**', '.github/workflows/daily.yaml']
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: wordlift/wordpress-nginx
 
 jobs:
   discover-commits:
@@ -10,49 +23,62 @@ jobs:
     outputs:
       commits: ${{ steps.get-commits.outputs.commits }}
     steps:
-      - uses: actions/checkout@v2
-      - name: Get commits to process
+      - name: Get releases to build
         id: get-commits
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          export since="2025-04-01"
-          
-          # Clone and setup the repository
           git config --global advice.detachedHead false
-          git clone \
-            --shallow-since="$since" \
-            --filter=blob:none \
-            --sparse \
+          git clone --quiet --shallow-since="90 days ago" --filter=blob:none --sparse \
             https://github.com/bitnami/containers
           cd containers
           git sparse-checkout set bitnami/wordpress-nginx
-          cd bitnami/wordpress-nginx
-          
-          # Get the commit logs and convert to JSON array
-          logs=$(git log --reverse --since="$since" --pretty=tformat:"%h|%s" --grep="\[bitnami/wordpress-nginx\] [R|r]elease" --author bitnami-bot@vmware.com --author containers@bitnami.com --author containers-bot@bitnami.com --author bitnami.bot@broadcom.com || true)
-          
-          # Convert to JSON array
-          commits_json="["
-          first=true
-          while IFS= read -r log; do
-            [ -z "$log" ] && continue
-          
-            short_commit=$(echo "$log" | cut -f1 -d'|')
-            commit=$(git rev-parse $short_commit)
-            message=$(echo "$log" | cut -f2- -d'|')
-            tag_with_prefix=$(echo "$message" | cut -f3 -d' ')
-            tag=${tag_with_prefix#wordpress-nginx-}
-          
-            if [ "$first" = true ]; then
-              first=false
-            else
-              commits_json+=","
+
+          # Oldest first: "<commit>|<subject>" for each Bitnami release commit.
+          list_releases() {
+            git log --reverse "$@" --pretty=tformat:'%H|%s' \
+              --grep='\[bitnami/wordpress-nginx\] [Rr]elease' \
+              --author bitnami.bot@broadcom.com --author containers-bot@bitnami.com --author containers@bitnami.com \
+              -- bitnami/wordpress-nginx
+          }
+          newest=$(list_releases | tail -n1)
+          newest_commit=${newest%%|*}
+
+          if [ "$EVENT" = pull_request ]; then
+            releases=$newest
+          else
+            releases=$(list_releases --since="30 days ago")
+          fi
+
+          commits='[]'
+          while IFS='|' read -r commit subject; do
+            [ -z "$commit" ] && continue
+            # Subject: "[bitnami/wordpress-nginx] Release 7.1.5-debian-12-r4 (#101091)"
+            tag=$(cut -d' ' -f3 <<< "$subject"); tag=${tag#wordpress-nginx-}
+            if ! [[ "$tag" =~ ^(([0-9]+)\.[0-9]+(\.[0-9]+)?)-([a-z]+-[0-9]+)-r[0-9]+$ ]]; then
+              echo "::warning::Skipping unexpected release subject: $subject"; continue
             fi
-          
-            commits_json+="{\"tag\":\"$tag\",\"commit\":\"$commit\",\"message\":\"$message\"}"
-          done <<< "$logs"
-          commits_json+="]"
-          
-          echo "commits=$commits_json" >> $GITHUB_OUTPUT
+            version=${BASH_REMATCH[1]} major=${BASH_REMATCH[2]} os=${BASH_REMATCH[4]}
+
+            if [ "$EVENT" != pull_request ]; then
+              status=$(curl -s -o /dev/null -w '%{http_code}' \
+                "https://hub.docker.com/v2/repositories/$IMAGE/tags/$tag")
+              case "$status" in
+                200) echo "$tag already published"; continue ;;
+                404) ;;
+                *) echo "::error::Docker Hub returned $status for $tag"; exit 1 ;;
+              esac
+            fi
+
+            latest=false; [ "$commit" = "$newest_commit" ] && latest=true
+            commits=$(jq -c --arg commit "$commit" --arg tag "$tag" --arg version "$version" \
+              --arg major "$major" --arg os "$os" --argjson latest "$latest" \
+              '. + [{commit: $commit, tag: $tag, version: $version, major: $major, os: $os, latest: $latest}]' \
+              <<< "$commits")
+          done <<< "$releases"
+
+          echo "To build: $commits"
+          echo "commits=$commits" >> "$GITHUB_OUTPUT"
 
   build-images:
     needs: discover-commits
@@ -60,52 +86,52 @@ jobs:
     if: needs.discover-commits.outputs.commits != '[]'
     strategy:
       matrix:
-        commit: ${{ fromJson(needs.discover-commits.outputs.commits) }}
-      fail-fast: false  # Allow other jobs to continue if one fails
+        release: ${{ fromJson(needs.discover-commits.outputs.commits) }}
+      fail-fast: false
+      max-parallel: 2
+    name: Build ${{ matrix.release.tag }}
+    env:
+      COMMIT: ${{ matrix.release.commit }}
+      TAG: ${{ matrix.release.tag }}
+      VERSION: ${{ matrix.release.version }}
+      MAJOR: ${{ matrix.release.major }}
+      OS: ${{ matrix.release.os }}
+      LATEST: ${{ matrix.release.latest }}
     steps:
-      - uses: actions/checkout@v2
-      - name: Build image for commit ${{ matrix.commit.tag }}
+      - uses: actions/checkout@v4
+
+      - name: Build Bitnami's image unchanged
         run: |
-          commit="${{ matrix.commit.commit }}"
-          tag="${{ matrix.commit.tag }}"
+          curl -fsSL "https://github.com/bitnami/containers/archive/$COMMIT.tar.gz" | tar xz
+          docker build -t bitnami-base "containers-$COMMIT/bitnami/wordpress-nginx/$MAJOR/$OS"
 
-          echo "*** Processing commit: $commit ***"
-          echo "*** Tag: $tag ***"
+      - name: Add phpredis
+        run: docker build redis --build-arg BASE_IMAGE=bitnami-base -t "$IMAGE:$TAG"
 
-          curl -L "https://github.com/bitnami/containers/archive/$commit.tar.gz" | tar xz
-          cd "containers-$commit/bitnami/wordpress-nginx"
+      - name: Check redis loads and the same extensions as Bitnami's image
+        run: |
+          modules() { docker run --rm --entrypoint php "$1" -m; }
+          diff <(modules bitnami-base) <(modules "$IMAGE:$TAG") | tee modules.diff || true
+          [ "$(grep -c '^[<>]' modules.diff)" = 1 ] && grep -qx '> redis' modules.diff
+          docker run --rm --entrypoint php "$IMAGE:$TAG" --ri redis
+          docker run --rm --entrypoint php-fpm "$IMAGE:$TAG" -t
 
-          # Apply the patch
-          echo "*** Applying patch ***"
-          curl -s https://gist.githubusercontent.com/ziodave/20ab49f5ea2e6e500255c7e5ff1fd5e2/raw/5417b50fe5b4667920297298c1887e4b37faa747/1.patch | patch -p1
-          
-          # Login to registries
-          echo ${{ secrets.GITHUB_TOKEN }} | docker login --username ${{ github.repository_owner }} --password-stdin ghcr.io
-          echo ${{ secrets.DOCKER_TOKEN }} | docker login --username ${{ secrets.DOCKER_USER }} --password-stdin
-          
-          # Prepare tags
-          version=$(echo $tag | cut -d '-' -f1)
-          major=$(echo $version | cut -d'.' -f1)
-          os=$(echo $tag | cut -d '-' -f2)
-          osrel=$(echo $tag | cut -d '-' -f3)
-          
-          tag0="wordlift/wordpress-nginx:$major"
-          tag1="wordlift/wordpress-nginx:$major-$os-$osrel"
-          tag2="wordlift/wordpress-nginx:$version"
-          tag3="wordlift/wordpress-nginx:$tag"
-          
-          echo "*** Building image with tags: $tag0, $tag1, $tag2, $tag3 ***"
-          
-          # Build and push
-          docker buildx build "6/debian-12" \
-            -t ghcr.io/$tag0 -t ghcr.io/$tag1 -t ghcr.io/$tag2 -t ghcr.io/$tag3 \
-            -t $tag0 -t $tag1 -t $tag2 -t $tag3
-          
-          docker push ghcr.io/$tag0
-          docker push ghcr.io/$tag1
-          docker push ghcr.io/$tag2
-          docker push ghcr.io/$tag3
-          docker push $tag0
-          docker push $tag1
-          docker push $tag2
-          docker push $tag3
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.DOCKER_TOKEN }}" | docker login -u "${{ secrets.DOCKER_USER }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+
+          tags=("$TAG")
+          # Moving tags follow the newest Bitnami release only, so an older revision built
+          # in the same run can never overwrite them.
+          if [ "$LATEST" = true ]; then
+            tags+=("$VERSION" "$MAJOR" "$MAJOR-$OS")
+          fi
+
+          for t in "${tags[@]}"; do
+            for ref in "$IMAGE:$t" "ghcr.io/$IMAGE:$t"; do
+              docker tag "$IMAGE:$TAG" "$ref"
+              docker push "$ref"
+            done
+          done
