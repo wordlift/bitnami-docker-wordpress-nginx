@@ -112,7 +112,8 @@ jobs:
         run: |
           modules() { docker run --rm --entrypoint php "$1" -m; }
           diff <(modules bitnami-base) <(modules "$IMAGE:$TAG") | tee modules.diff || true
-          [ "$(grep -c '^[<>]' modules.diff)" = 1 ] && grep -qx '> redis' modules.diff
+          grep -qx '> redis' modules.diff || { echo "::error::redis was not added"; exit 1; }
+          [ "$(grep -c '^[<>]' modules.diff)" = 1 ] || { echo "::error::Extensions changed besides redis"; exit 1; }
           docker run --rm --entrypoint php "$IMAGE:$TAG" --ri redis
           docker run --rm --entrypoint php-fpm "$IMAGE:$TAG" -t
 
