@@ -20,7 +20,16 @@ docker build -t bitnami-base <bitnami/containers checkout>/bitnami/wordpress-ngi
 docker build redis --build-arg BASE_IMAGE=bitnami-base -t wordlift/wordpress-nginx:local
 ```
 
-The images are published to the Docker Hub at [wordlift/wordpress-nginx](https://hub.docker.com/r/wordlift/wordpress-nginx/tags).
+The images are published to the Docker Hub at [wordlift/wordpress-nginx](https://hub.docker.com/r/wordlift/wordpress-nginx/tags) and to `ghcr.io/wordlift/wordpress-nginx`.
+
+GitHub disables the nightly workflow after 60 days without commits to this repo. When that happens, turn it back on and run it once to catch up:
+
+```sh
+gh workflow enable daily.yaml
+gh workflow run daily.yaml
+```
+
+On catch-up, releases older than 30 days are skipped, except the newest one, so the moving tags always end up on it.
 
 [php-patch/](php-patch/) is separate: it swaps PHP 8.2.35 into the WordPress 6.x images still in use.
 

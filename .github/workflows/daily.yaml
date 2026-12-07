@@ -48,6 +48,9 @@ jobs:
             releases=$newest
           else
             releases=$(list_releases --since="30 days ago")
+            # Always consider the newest release, even if older than 30 days (e.g. after the
+            # workflow was disabled), so the moving tags can always catch up.
+            grep -qF "$newest_commit" <<< "$releases" || releases=$(printf '%s\n%s' "$releases" "$newest")
           fi
 
           commits='[]'
@@ -123,16 +126,21 @@ jobs:
           echo "${{ secrets.DOCKER_TOKEN }}" | docker login -u "${{ secrets.DOCKER_USER }}" --password-stdin
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
 
-          tags=("$TAG")
           # Moving tags follow the newest Bitnami release only, so an older revision built
           # in the same run can never overwrite them.
+          tags=()
           if [ "$LATEST" = true ]; then
             tags+=("$VERSION" "$MAJOR" "$MAJOR-$OS")
           fi
 
-          for t in "${tags[@]}"; do
-            for ref in "$IMAGE:$t" "ghcr.io/$IMAGE:$t"; do
-              docker tag "$IMAGE:$TAG" "$ref"
-              docker push "$ref"
-            done
+          refs=()
+          for t in "${tags[@]}" "$TAG"; do refs+=("ghcr.io/$IMAGE:$t"); done
+          for t in "${tags[@]}"; do refs+=("$IMAGE:$t"); done
+          # Last: discovery treats this tag on Docker Hub as "release published", so it is
+          # pushed only once every other push has succeeded, and a failed run is retried.
+          refs+=("$IMAGE:$TAG")
+
+          for ref in "${refs[@]}"; do
+            docker tag "$IMAGE:$TAG" "$ref"
+            docker push "$ref"
           done
